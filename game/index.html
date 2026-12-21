@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Canyon Courier — a flight game</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1a0f14; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Canyon Courier: steer the mail plane up and down through canyon gates, collect parcels and avoid the rock walls"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* Canyon Courier: a side-scrolling flight game in one file.
+   Thread the little mail plane through a winding canyon: slip through every
+   gate ring for points, scoop up the floating parcels, and keep the wings off
+   the rock. Three scrapes and the run is over. */
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot');                 // start | play | end (screenshot mode)
+const SEED = Number(params.get('seed') || '1') >>> 0;
+
+/* ---------- deterministic rng ---------- */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/* ---------- canyon geometry ---------- */
+/* The canyon is a corridor whose midline wanders as a sum of sines over
+   distance and whose height shrinks slowly as the run goes on. The plane
+   stays at a fixed screen x while the world scrolls past it. */
+function corridor(x, dist, seed, H) {
+  const r = mulberry32(seed ^ 0x51ab);
+  const p1 = r() * 9, p2 = r() * 9;
+  const mid = H * 0.5 + (H * 0.16) * Math.sin((dist + x) * 0.0011 + p1) + (H * 0.07) * Math.sin((dist + x) * 0.0037 + p2);
+  const gap = Math.max(210, 340 - dist * 0.006);
+  return { top: mid - gap / 2, bot: mid + gap / 2, mid };
+}
+
+/* ---------- game state ---------- */
+const G = {
+  mode: 'title',           // title | play | over
+  seed: SEED,
+  dist: 0,
+  speed: 260,              // px per second of world scroll
+  planeY: 0, planeVY: 0,
+  score: 0, gates: 0, parcels: 0, lives: 3,
+  invuln: 0, shake: 0, flash: 0,
+  gatesList: [],           // {x (world dist), cy, passed}
+  parcelList: [],          // {x, y, taken}
+  nextGate: 700, nextParcel: 420,
+  time: 0,
+  keys: { up: false, down: false },
+  pointerY: null,
+  best: 0,
+};
+
+function reset(seed) {
+  G.seed = seed >>> 0;
+  G.dist = 0; G.speed = 260;
+  G.score = 0; G.gates = 0; G.parcels = 0; G.lives = 3;
+  G.invuln = 0; G.shake = 0; G.flash = 0;
+  G.gatesList = []; G.parcelList = [];
+  G.nextGate = 700; G.nextParcel = 420;
+  G.planeVY = 0;
+  G.planeY = window.innerHeight * 0.5;
+}
+
+/* ---------- spawning ---------- */
+function spawnAhead(W, H) {
+  const horizon = G.dist + W + 400;
+  while (G.nextGate < horizon) {
+    const c = corridor(0, G.nextGate, G.seed, H);
+    G.gatesList.push({ x: G.nextGate, cy: c.mid, passed: false });
+    const r = mulberry32(G.seed ^ (G.nextGate | 0));
+    G.nextGate += 560 + r() * 260;
+  }
+  while (G.nextParcel < horizon) {
+    const c = corridor(0, G.nextParcel, G.seed, H);
+    const r = mulberry32((G.seed ^ 0x77) ^ (G.nextParcel | 0));
+    const y = c.top + 40 + r() * Math.max(10, (c.bot - c.top) - 80);
+    G.parcelList.push({ x: G.nextParcel, y, taken: false });
+    G.nextParcel += 300 + r() * 320;
+  }
+  G.gatesList = G.gatesList.filter(g => g.x > G.dist - 200);
+  G.parcelList = G.parcelList.filter(p => !p.taken && p.x > G.dist - 200);
+}
+
+/* ---------- audio (tiny beeps, created on first gesture) ---------- */
+let AC = null;
+function beep(freq, dur, type, gain) {
+  try {
+    if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type || 'square'; o.frequency.value = freq;
+    g.gain.value = gain || 0.05;
+    o.connect(g); g.connect(AC.destination);
+    o.start(); g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime + dur);
+    o.stop(AC.currentTime + dur);
+  } catch (e) { /* audio is a bonus, never a blocker */ }
+}
+
+/* ---------- update ---------- */
+function scrape() {
+  if (G.invuln > 0) return;
+  G.lives -= 1; G.invuln = 1.4; G.shake = 10; G.flash = 0.25;
+  beep(110, 0.25, 'sawtooth', 0.08);
+  if (G.lives <= 0) {
+    G.mode = 'over';
+    G.best = Math.max(G.best, G.score);
+    statusEl.textContent = 'Game over. Score ' + Math.floor(G.score) + '. Press Enter to fly again.';
+  }
+}
+
+function update(dt, W, H) {
+  G.time += dt;
+  if (G.mode !== 'play') return;
+  G.speed = 260 + Math.min(260, G.dist * 0.012);
+  G.dist += G.speed * dt;
+
+  const ACC = 1500, MAXV = 430;
+  if (G.keys.up) G.planeVY -= ACC * dt;
+  if (G.keys.down) G.planeVY += ACC * dt;
+  if (G.pointerY !== null) {
+    const dy = G.pointerY - G.planeY;
+    G.planeVY += Math.max(-2600, Math.min(2600, dy * 14)) * dt * 4;
+  }
+  if (!G.keys.up && !G.keys.down && G.pointerY === null) G.planeVY *= Math.pow(0.0018, dt); // settle
+  G.planeVY = Math.max(-MAXV, Math.min(MAXV, G.planeVY));
+  G.planeY += G.planeVY * dt;
+  if (G.invuln > 0) G.invuln -= dt;
+  if (G.shake > 0) G.shake = Math.max(0, G.shake - dt * 26);
+  if (G.flash > 0) G.flash -= dt;
+
+  spawnAhead(W, H);
+  const planeX = W * 0.24;
+  const c = corridor(planeX, G.dist, G.seed, H);
+  const R = 15; // plane half-height for collisions
+  if (G.planeY - R < c.top || G.planeY + R > c.bot) {
+    G.planeY = Math.max(c.top + R, Math.min(c.bot - R, G.planeY));
+    scrape();
+  }
+  for (const g of G.gatesList) {
+    const sx = g.x - G.dist;
+    if (!g.passed && sx < planeX - 6) {
+      g.passed = true;
+      if (Math.abs(G.planeY - g.cy) < 52) {
+        G.gates += 1; G.score += 100;
+        beep(660, 0.09, 'square', 0.05); setTimeout(() => beep(880, 0.12, 'square', 0.05), 70);
+      } else {
+        scrape(); // clipped the gate frame
+      }
+    }
+  }
+  for (const p of G.parcelList) {
+    const sx = p.x - G.dist;
+    if (!p.taken && Math.abs(sx - planeX) < 30 && Math.abs(p.y - G.planeY) < 30) {
+      p.taken = true; G.parcels += 1; G.score += 40;
+      beep(990, 0.08, 'triangle', 0.06);
+    }
+  }
+  G.score += dt * 6; // distance tick
+}
+
+/* ---------- drawing ---------- */
+function drawPlane(x, y, tilt, blink) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(tilt);
+  if (blink) ctx.globalAlpha = 0.35;
+  // tail
+  ctx.fillStyle = '#d64541';
+  ctx.beginPath(); ctx.moveTo(-16, 0); ctx.lineTo(-26, -11); ctx.lineTo(-22, 0); ctx.lineTo(-26, 11); ctx.closePath(); ctx.fill();
+  // body
+  ctx.fillStyle = '#f4f1ea';
+  ctx.beginPath(); ctx.ellipse(0, 0, 24, 9, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#8a2f2b'; ctx.lineWidth = 2; ctx.stroke();
+  // mail stripe
+  ctx.fillStyle = '#2f6fb2';
+  ctx.fillRect(-12, -2.5, 26, 5);
+  // wing
+  ctx.fillStyle = '#e8b13c';
+  ctx.beginPath(); ctx.moveTo(-2, 2); ctx.lineTo(8, 16); ctx.lineTo(16, 15); ctx.lineTo(8, 1); ctx.closePath(); ctx.fill();
+  // cockpit
+  ctx.fillStyle = '#bfe3f2';
+  ctx.beginPath(); ctx.ellipse(9, -4, 7, 4.5, -0.2, 0, Math.PI * 2); ctx.fill();
+  // nose + prop
+  ctx.fillStyle = '#d64541';
+  ctx.beginPath(); ctx.ellipse(23, 0, 5, 6, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(40,40,40,0.65)'; ctx.lineWidth = 3;
+  const spin = Math.sin(G.time * 40) * 11;
+  ctx.beginPath(); ctx.moveTo(28, -11 + spin * 0.2); ctx.lineTo(28, 11 - spin * 0.2); ctx.stroke();
+  ctx.restore();
+}
+
+function drawRock(W, H, seed, dist) {
+  // ceiling ridge
+  ctx.beginPath(); ctx.moveTo(0, 0);
+  for (let x = 0; x <= W; x += 16) ctx.lineTo(x, corridor(x, dist, seed, H).top);
+  ctx.lineTo(W, 0); ctx.closePath();
+  const grad = ctx.createLinearGradient(0, 0, 0, H * 0.4);
+  grad.addColorStop(0, '#5a3428'); grad.addColorStop(1, '#8a5a3b');
+  ctx.fillStyle = grad; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,190,120,0.35)'; ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let x = 0; x <= W; x += 16) { const y = corridor(x, dist, seed, H).top; if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+  ctx.stroke();
+  // floor ridge
+  ctx.beginPath(); ctx.moveTo(0, H);
+  for (let x = 0; x <= W; x += 16) ctx.lineTo(x, corridor(x, dist, seed, H).bot);
+  ctx.lineTo(W, H); ctx.closePath();
+  const grad2 = ctx.createLinearGradient(0, H * 0.6, 0, H);
+  grad2.addColorStop(0, '#7a4a30'); grad2.addColorStop(1, '#472a1e');
+  ctx.fillStyle = grad2; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,190,120,0.3)';
+  ctx.beginPath();
+  for (let x = 0; x <= W; x += 16) { const y = corridor(x, dist, seed, H).bot; if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }
+  ctx.stroke();
+  // strata speckles
+  ctx.fillStyle = 'rgba(0,0,0,0.18)';
+  const r = mulberry32(seed ^ 0xbeef);
+  for (let i = 0; i < 40; i++) {
+    const x = ((r() * 4000 - dist * 0.9) % (W + 80) + W + 80) % (W + 80) - 40;
+    const onTop = r() > 0.5;
+    const cc = corridor(Math.max(0, x), dist, seed, H);
+    const y = onTop ? r() * cc.top : cc.bot + r() * Math.max(1, H - cc.bot);
+    ctx.fillRect(x, y, 14 + r() * 22, 3);
+  }
+}
+
+function drawGate(sx, cy) {
+  ctx.save();
+  ctx.translate(sx, cy);
+  ctx.strokeStyle = '#ffd94d'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.ellipse(0, 0, 16, 52, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = '#b97e10'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.ellipse(0, 0, 22, 58, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = '#ffd94d';
+  ctx.beginPath(); ctx.moveTo(0, -66); ctx.lineTo(14, -52); ctx.lineTo(-14, -52); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function drawParcel(x, y) {
+  ctx.save(); ctx.translate(x, y);
+  const bob = Math.sin(G.time * 3 + x * 0.05) * 3;
+  ctx.translate(0, bob);
+  ctx.fillStyle = '#c98d4b'; ctx.fillRect(-11, -8, 22, 16);
+  ctx.strokeStyle = '#7c4f22'; ctx.lineWidth = 2; ctx.strokeRect(-11, -8, 22, 16);
+  ctx.beginPath(); ctx.moveTo(-11, 0); ctx.lineTo(11, 0); ctx.moveTo(0, -8); ctx.lineTo(0, 8); ctx.stroke();
+  ctx.fillStyle = '#fff6e0'; ctx.fillRect(-5, -14, 10, 6);
+  ctx.restore();
+}
+
+function drawHUD(W) {
+  ctx.fillStyle = 'rgba(20,10,6,0.55)';
+  ctx.fillRect(12, 12, 252, 64);
+  ctx.strokeStyle = 'rgba(255,217,77,0.6)'; ctx.lineWidth = 1; ctx.strokeRect(12, 12, 252, 64);
+  ctx.fillStyle = '#ffe9b0'; ctx.font = 'bold 19px system-ui, sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('SCORE ' + Math.floor(G.score), 24, 38);
+  ctx.font = '14px system-ui, sans-serif'; ctx.fillStyle = '#ffd9c0';
+  ctx.fillText('Gates ' + G.gates + '   Parcels ' + G.parcels + '   ' + Math.floor(G.dist / 50) + ' m', 24, 62);
+  // lives as little hearts
+  for (let i = 0; i < 3; i++) {
+    ctx.save(); ctx.translate(W - 34 - i * 34, 30);
+    ctx.fillStyle = i < G.lives ? '#ff6b5e' : 'rgba(255,255,255,0.18)';
+    ctx.beginPath(); ctx.moveTo(0, 8); ctx.bezierCurveTo(-14, -6, -4, -14, 0, -4); ctx.bezierCurveTo(4, -14, 14, -6, 0, 8); ctx.fill();
+    ctx.restore();
+  }
+}
+
+function panel(W, H, title, lines, accent) {
+  ctx.fillStyle = 'rgba(24,10,8,0.72)';
+  const pw = Math.min(560, W * 0.86), ph = 218 + lines.length * 30;
+  const px = (W - pw) / 2, py = (H - ph) / 2;
+  ctx.fillRect(px, py, pw, ph);
+  ctx.strokeStyle = accent; ctx.lineWidth = 3; ctx.strokeRect(px, py, pw, ph);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = accent; ctx.font = 'bold 44px system-ui, sans-serif';
+  ctx.fillText(title, W / 2, py + 62);
+  ctx.fillStyle = '#ffe9b0'; ctx.font = '18px system-ui, sans-serif';
+  lines.forEach((ln, i) => ctx.fillText(ln, W / 2, py + 108 + i * 30));
+}
+
+function draw(W, H) {
+  // sky inside the canyon: warm dusk gradient
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#f7a54d'); sky.addColorStop(0.55, '#e2603f'); sky.addColorStop(1, '#7e2f35');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+  // distant mesas (parallax)
+  ctx.fillStyle = 'rgba(90,30,40,0.45)';
+  const r = mulberry32(G.seed ^ 0x5eed);
+  for (let i = 0; i < 7; i++) {
+    const mw = 130 + r() * 160, mh = 90 + r() * 150;
+    const mx = ((i * 340 + r() * 120 - G.dist * 0.25) % (W + 420) + W + 420) % (W + 420) - 210;
+    ctx.fillRect(mx, H * 0.62 - mh, mw, mh);
+    ctx.fillRect(mx + mw * 0.2, H * 0.62 - mh - 16, mw * 0.6, 16);
+  }
+  // sun
+  ctx.fillStyle = 'rgba(255,230,160,0.9)';
+  ctx.beginPath(); ctx.arc(W * 0.78, H * 0.3, 34, 0, Math.PI * 2); ctx.fill();
+
+  drawRock(W, H, G.seed, G.dist);
+
+  for (const p of G.parcelList) drawParcel(p.x - G.dist, p.y);
+  for (const g of G.gatesList) drawGate(g.x - G.dist, g.cy);
+
+  if (G.flash > 0) { ctx.fillStyle = 'rgba(255,60,40,' + (G.flash * 1.4) + ')'; ctx.fillRect(0, 0, W, H); }
+  ctx.save();
+  if (G.shake > 0) ctx.translate((Math.random() - 0.5) * G.shake, (Math.random() - 0.5) * G.shake);
+  const blink = G.invuln > 0 && Math.floor(G.time * 12) % 2 === 0;
+  drawPlane(W * 0.24, G.planeY, Math.max(-0.45, Math.min(0.45, G.planeVY * 0.0009)), blink);
+  ctx.restore();
+
+  if (G.mode === 'play' || G.mode === 'over') drawHUD(W);
+  if (G.mode === 'title') {
+    panel(W, H, 'CANYON COURIER', [
+      'Steer the mail plane through the canyon gates.',
+      'Up / Down arrows or W / S — or drag — to climb and dive.',
+      'Gold rings: +100 · Parcels: +40 · Rock: -1 heart',
+      'Press Enter or tap to take off',
+    ], '#ffd94d');
+  } else if (G.mode === 'over') {
+    panel(W, H, 'DOWN IN THE CANYON', [
+      'Score ' + Math.floor(G.score) + '   ·   Best ' + Math.floor(G.best),
+      'Gates cleared ' + G.gates + ' · Parcels delivered ' + G.parcels,
+      'Distance ' + Math.floor(G.dist / 50) + ' m',
+      'Press Enter or tap to fly again',
+    ], '#ff6b5e');
+  }
+}
+
+/* ---------- sizing & loop ---------- */
+function resize() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.floor(window.innerWidth * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt, window.innerWidth, window.innerHeight);
+  draw(window.innerWidth, window.innerHeight);
+  requestAnimationFrame(frame);
+}
+
+/* ---------- input ---------- */
+function startOrRestart() {
+  if (G.mode === 'title') { G.mode = 'play'; statusEl.textContent = 'Flying. Steer with up and down arrows.'; }
+  else if (G.mode === 'over') { reset((Math.random() * 1e9) >>> 0); G.mode = 'play'; }
+}
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') { G.keys.up = true; e.preventDefault(); }
+  if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') { G.keys.down = true; e.preventDefault(); }
+  if (e.key === 'Enter' || e.key === ' ') startOrRestart();
+});
+window.addEventListener('keyup', (e) => {
+  if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') G.keys.up = false;
+  if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') G.keys.down = false;
+});
+canvas.addEventListener('pointerdown', (e) => { startOrRestart(); G.pointerY = e.clientY; });
+canvas.addEventListener('pointermove', (e) => { if (e.buttons) G.pointerY = e.clientY; });
+window.addEventListener('pointerup', () => { G.pointerY = null; });
+
+/* ---------- boot ---------- */
+reset(SEED);
+if (SHOT === 'play' || SHOT === 'end') {
+  // Deterministic mid-run scene for screenshots: fast-forward the simulation
+  // with a gentle autopilot so the frame shows real gameplay.
+  G.mode = 'play';
+  const W = window.innerWidth, H = window.innerHeight;
+  spawnAhead(W, H);
+  const steps = SHOT === 'play' ? 300 : 460;
+  for (let i = 0; i < steps; i++) {
+    const c = corridor(W * 0.24, G.dist, G.seed, H);
+    G.keys.up = G.planeY > c.mid + 8;
+    G.keys.down = G.planeY < c.mid - 8;
+    update(1 / 60, W, H);
+    if (SHOT === 'end' && i === steps - 40) { G.lives = 1; G.invuln = 0; G.planeY = corridor(W * 0.24, G.dist, G.seed, H).top - 60; }
+  }
+  G.keys.up = G.keys.down = false;
+  if (SHOT === 'end') { G.mode = 'over'; G.best = Math.max(G.best, G.score); }
+  draw(W, H);
+} else {
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
